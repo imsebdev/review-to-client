@@ -529,7 +529,8 @@
     // ── SLIDESHOW ──────────────────────────────────────
     // The slideshow works on slides, not files: a print PDF that has a picture of it is left out
     // (the picture's slide offers both downloads), and a PDF without a picture gets one slide per
-    // page, drawn by /api/preview. Downloads, zips and the pick grid still use sorted.files.
+    // page, drawn by /api/preview. Label files (LABEL group) are left out of the slideshow.
+    // Downloads, zips and the pick grid still use sorted.files, so labels stay available there.
     let filter = 'all', view = [], cur = 0, navTarget = null; // navTarget: slide we are scrolling to
     let slides = [];
     const multiGroup = () => sorted.groups.length > 1;
@@ -540,6 +541,7 @@
       slides = [];
       for (const f of sorted.files) {
         if (f.pairedWith) continue;
+        if (isLabel(f)) continue; // labels (frilagda priser): downloads and zips only
         if (f.ext === 'pdf' && attIdOf(f)) slides.push({ f, pdf: true, page: 1, pages: 0 });
         else slides.push({ f });
       }
