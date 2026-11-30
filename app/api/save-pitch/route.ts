@@ -1,6 +1,7 @@
 // app/api/save-pitch/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { Redis } from "@upstash/redis";
+import { reviewLink } from "../../../lib/review-link";
 
 const kv = new Redis({
   url: process.env.UPSTASH_REDIS_REST_URL!,
@@ -29,7 +30,9 @@ export async function POST(req: NextRequest) {
   });
 
   const baseUrl = process.env.PUBLIC_BASE_URL || "http://localhost:3000";
-  const url = `${baseUrl}/pitch/index.html?taskId=${taskId}`;
+  // This route doesn't read the card, so the per-card checkbox can't apply here:
+  // v2 only when REVIEW_PAGE=v2 (see lib/review-link.ts).
+  const { link: url } = reviewLink(baseUrl, taskId, null);
 
   return NextResponse.json({ ok: true, url });
 }

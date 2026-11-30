@@ -18,6 +18,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Redis } from "@upstash/redis";
 import { attachmentUrls, fetchTask, taskFields } from "../../../lib/clickup-task";
+import { reviewLink } from "../../../lib/review-link";
 import { emailConfigured, escapeHtml, sendMail } from "../../../lib/email";
 
 const kv = new Redis({
@@ -85,9 +86,10 @@ export async function POST(req: NextRequest) {
   const preview = attachmentUrls(task).join(",");
   const created = task.date_created ? new Date(Number(task.date_created)).toISOString() : "";
   const baseUrl = process.env.PUBLIC_BASE_URL || "https://review-to-client.vercel.app";
-  const link = `${baseUrl}/pitch/index.html?taskId=${taskId}`;
+  // Which page new links open: REVIEW_PAGE (old | card | v2), see lib/review-link.ts
+  const { link, page } = reviewLink(baseUrl, taskId, task);
 
-  const result: Record<string, unknown> = { ok: true, live, taskId, link };
+  const result: Record<string, unknown> = { ok: true, live, taskId, link, page };
 
   // 1) Save the pitch (same record shape as /api/save-pitch)
   try {
