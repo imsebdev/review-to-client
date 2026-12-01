@@ -221,7 +221,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Audit trail + visible notice (live sends only get the card comment and Slack line; tests only the audit line).
+  // Audit trail + visible notice (live sends get the card comment, tests only the audit line). No Slack message.
   const warnings = await readinessWarnings(taskId, task).catch(() => [] as string[]);
   result.warnings = warnings;
   const at = Date.now();
@@ -254,23 +254,7 @@ export async function POST(req: NextRequest) {
         ...(warnings.length ? ["", "⚠️ Check this card:", ...warnings.map((w) => `• ${w}`)] : []),
       ];
       const comment = await postClickUpComment(taskId, lines.join("\n")).catch((e) => `failed ${String(e).slice(0, 80)}`);
-      const hook = process.env.SLACK_WEBHOOK_ALERTS || process.env.SLACK_WEBHOOK_ORDERS;
-      let slack = "skipped (no Slack webhook)";
-      if (hook) {
-        const slackText =
-          `📤 *Sent to seller:* <https://app.clickup.com/t/${taskId}|${label.replace(/[<>|]/g, "")} – #${taskId}>\n` +
-          `🕒 ${stockholm(at)} · trigger: ${trigger}\n` +
-          `✉️ ${String(result.email)} → ${f.requesterEmail || "no requester email"}` +
-          (warnings.length ? `\n⚠️ *Check this card:* ${warnings.join("; ")}` : "");
-        slack = await fetch(hook, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: slackText }),
-        })
-          .then((r) => (r.ok ? "ok" : `failed ${r.status}`))
-          .catch(() => "failed");
-      }
-      console.log(`send-to-seller notice: task ${taskId} comment=${comment} slack=${slack} warnings=${warnings.length}`);
+      console.log(`send-to-seller notice: task ${taskId} comment=${comment} warnings=${warnings.length}`);
     })().catch((e) => console.error("send-to-seller: notice failed", e)),
   );
 
