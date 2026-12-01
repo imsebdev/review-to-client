@@ -18,6 +18,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import { Redis } from "@upstash/redis";
 import { runCheck } from "../../../lib/checker/run";
+import { audit, setLastAiCheck } from "../../../lib/audit";
 import { clickupText, postClickUpComment, postSlack, slackText } from "../../../lib/checker/report";
 
 export const dynamic = "force-dynamic";
@@ -59,6 +60,17 @@ async function checkAndReport(taskId: string, live: boolean, movedBy?: string) {
   try {
     const report = await runCheck(taskId);
     if (movedBy) report.movedBy = movedBy.toLowerCase();
+    // Remember the result so Send to Seller can warn when a card goes out with open errors (never blocks).
+    {
+      const issues = [...report.orderIssues, ...report.files.flatMap((f) => f.issues)];
+      await setLastAiCheck(taskId, {
+        status: report.status,
+        at: Date.now(),
+        errors: issues.filter((i) => i.severity === "error").length,
+        warnings: issues.filter((i) => i.severity !== "error").length,
+      });
+      await audit({ taskId, event: "AI check ran", by: movedBy || undefined, detail: { status: report.status, live } });
+    }
     if (report.status === "skipped") {
       console.log(`ai-check ${taskId}: skipped (not a Coop order: "${report.title}")`);
       return { report, slack: "skipped", comment: "skipped" };
