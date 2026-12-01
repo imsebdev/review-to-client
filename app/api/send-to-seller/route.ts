@@ -20,6 +20,9 @@ import { Redis } from "@upstash/redis";
 import { attachmentUrls, fetchTask, taskFields } from "../../../lib/clickup-task";
 import { reviewLink } from "../../../lib/review-link";
 import { emailConfigured, escapeHtml, sendMail } from "../../../lib/email";
+import { waitUntil } from "@vercel/functions";
+import { audit, getLastAiCheck, stockholm } from "../../../lib/audit";
+import { postClickUpComment } from "../../../lib/checker/report";
 
 const kv = new Redis({
   url: process.env.UPSTASH_REDIS_REST_URL!,
@@ -50,6 +53,32 @@ function emailHtml(name: string, link: string): string {
   );
 }
 
+/** Who called us: the label from the URL (?src=...), the ClickUp automation id when ClickUp sends one, and the caller's headers. Never the secret. */
+function callerInfo(req: NextRequest, body: any, q: URLSearchParams) {
+  const str = (v: unknown) => (v === undefined || v === null || v === "" ? undefined : String(v).slice(0, 120));
+  return {
+    source: str(q.get("src") || req.headers.get("x-src")) || "unlabelled",
+    automationId: str(body?.auto_id ?? body?.payload?.auto_id),
+    triggerId: str(body?.trigger_id ?? body?.payload?.trigger_id),
+    userAgent: str(req.headers.get("user-agent")),
+    ip: str((req.headers.get("x-forwarded-for") || "").split(",")[0].trim()),
+    bodyKeys: body && typeof body === "object" ? Object.keys(body).slice(0, 15) : [],
+  };
+}
+
+/** Reasons to double-check a card that is being sent. Warnings only: they never stop the send. */
+async function readinessWarnings(taskId: string, task: any): Promise<string[]> {
+  const out: string[] = [];
+  const expected = (process.env.SEND_TO_SELLER_EXPECT_STATUS || "send to seller").toLowerCase();
+  const status = String(task?.status?.status || "").toLowerCase();
+  if (status && status !== expected) out.push(`card status is "${status}", not "${expected}"`);
+  const last = await getLastAiCheck(taskId);
+  if (!last) out.push("no AI check result is recorded for this card");
+  else if (last.status === "failed") out.push(`last AI check found ${last.errors} error(s) that may still be open`);
+  else if (last.status === "incomplete") out.push("last AI check was incomplete (manus or flyer missing)");
+  return out;
+}
+
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => ({}));
   const q = new URL(req.url).searchParams;
@@ -67,11 +96,18 @@ export async function POST(req: NextRequest) {
   }
 
   const live = process.env.SEND_TO_SELLER_LIVE === "1" && q.get("test") !== "1";
+  const caller = callerInfo(req, body, q);
+
+  // Written first, so even a crash further down leaves a trace that the route was called.
+  await audit({ taskId, event: "send-to-seller called", source: caller.source, detail: { live, ...caller } });
 
   // Ignore duplicate triggers (ClickUp can fire twice) for 60 seconds on live runs.
   if (live) {
     const first = await kv.set(`sts:sent:${taskId}`, Date.now(), { nx: true, ex: 60 });
-    if (!first) return NextResponse.json({ ok: true, skipped: "duplicate trigger" });
+    if (!first) {
+      await audit({ taskId, event: "send-to-seller ignored (duplicate within 60 s)", source: caller.source });
+      return NextResponse.json({ ok: true, skipped: "duplicate trigger" });
+    }
   }
 
   let task: any;
@@ -79,6 +115,7 @@ export async function POST(req: NextRequest) {
     task = await fetchTask(taskId);
   } catch (e) {
     console.error("send-to-seller: task fetch failed", e);
+    await audit({ taskId, event: "send-to-seller failed (could not read task)", source: caller.source });
     return NextResponse.json({ ok: false, error: "Could not read task" }, { status: 502 });
   }
 
@@ -183,6 +220,59 @@ export async function POST(req: NextRequest) {
       }
     }
   }
+
+  // Audit trail + visible notice (live sends only get the card comment and Slack line; tests only the audit line).
+  const warnings = await readinessWarnings(taskId, task).catch(() => [] as string[]);
+  result.warnings = warnings;
+  const at = Date.now();
+  waitUntil(
+    (async () => {
+      await audit({
+        taskId,
+        event: live ? "sent to seller" : "send-to-seller test run",
+        source: caller.source,
+        detail: {
+          live,
+          page,
+          email: result.email,
+          reviewLinkField: result.reviewLinkField,
+          cardStatus: task?.status?.status,
+          warnings,
+          automationId: caller.automationId,
+          triggerId: caller.triggerId,
+        },
+      });
+      if (!live) return;
+      const trigger =
+        caller.source + (caller.automationId ? ` (automation ${caller.automationId})` : "") + (caller.source === "unlabelled" ? " – caller not labelled" : "");
+      const lines = [
+        "📤 Sent to seller",
+        `🕒 ${stockholm(at)} (Stockholm)`,
+        `🔔 Trigger: ${trigger}`,
+        `✉️ Email: ${String(result.email)} → ${f.requesterEmail || "no requester email"}`,
+        `🔗 Review page: ${page}`,
+        ...(warnings.length ? ["", "⚠️ Check this card:", ...warnings.map((w) => `• ${w}`)] : []),
+      ];
+      const comment = await postClickUpComment(taskId, lines.join("\n")).catch((e) => `failed ${String(e).slice(0, 80)}`);
+      const hook = process.env.SLACK_WEBHOOK_ALERTS || process.env.SLACK_WEBHOOK_ORDERS;
+      let slack = "skipped (no Slack webhook)";
+      if (hook) {
+        const slackText =
+          `📤 *Sent to seller:* <https://app.clickup.com/t/${taskId}|${label.replace(/[<>|]/g, "")} – #${taskId}>\n` +
+          `🕒 ${stockholm(at)} · trigger: ${trigger}\n` +
+          `✉️ ${String(result.email)} → ${f.requesterEmail || "no requester email"}` +
+          (warnings.length ? `\n⚠️ *Check this card:* ${warnings.join("; ")}` : "");
+        slack = await fetch(hook, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: slackText }),
+        })
+          .then((r) => (r.ok ? "ok" : `failed ${r.status}`))
+          .catch(() => "failed");
+      }
+      console.log(`send-to-seller notice: task ${taskId} comment=${comment} slack=${slack} warnings=${warnings.length}`);
+    })().catch((e) => console.error("send-to-seller: notice failed", e)),
+  );
 
   return NextResponse.json(result);
 }
