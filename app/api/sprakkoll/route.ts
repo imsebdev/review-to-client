@@ -28,7 +28,7 @@ import { waitUntil } from "@vercel/functions";
 import { Redis } from "@upstash/redis";
 import { fetchTask } from "../../../lib/clickup-task";
 import { postClickUpComment, postSlack } from "../../../lib/checker/report";
-import { proofread, commentText, slackLine, type SprakField } from "../../../lib/sprakkoll";
+import { proofread, commentText, slackLine, saveCorrectedMessage, type SprakField } from "../../../lib/sprakkoll";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -73,6 +73,9 @@ async function run(taskId: string, opts: { live: boolean; dry: boolean; force: b
   }
 
   const r = await proofread(fields);
+  // the layer: the review page will show this corrected message (field unchanged)
+  const msg = r.fields.find((f) => f.key === "message");
+  if (msg && !opts.dry) await saveCorrectedMessage(msg.text, msg.corrected);
   const listId = String(task?.list?.id || "");
   const mayComment = opts.live || TEST_LISTS.includes(listId);
 
