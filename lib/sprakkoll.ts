@@ -10,6 +10,8 @@
 // Separate from the AI content checker (lib/checker/*), which checks the designs. It only reuses
 // the checker's Claude call (askJson) and is otherwise independent.
 
+import { createHash } from "crypto";
+import { Redis } from "@upstash/redis";
 import { askJson, type Usage } from "./checker/anthropic";
 
 export type SprakField = { key: "message" | "company"; label: string; text: string };
@@ -61,6 +63,7 @@ Report ONLY real mistakes a careful Swedish/English proofreader would fix:
 Do NOT report, and never change:
 - tone, word choice, style, sentence length, informal greetings, emojis, the "// Mvh, Name" signature style
 - brand, store and product names: Coop, Stora Coop, Coop+, X:-TRA, Veckoboost, MVK, SpiderAds, people's names
+- campaign names written right after a brand/store name, with their capitals (Coop+ Jul, Stora Coop Jul, Coop Påsk)
 - sizes and formats (70x100, 1080x1080, A4), week numbers (V48, v.48), prices, dates
 - anything inside quotation marks that is a file name (e.g. "Stora-Coop_V48 - Jul- 70x100 - Skylt - Tryckfil.zip")
 - English words commonly used in Swedish agency talk (korr, deadline, feedback, zip)
@@ -109,14 +112,70 @@ export async function proofread(fields: SprakField[]): Promise<SprakResult> {
   return { fields: out, fixCount: out.reduce((n, f) => n + f.fixes.length, 0), usage, ms: Date.now() - t0 };
 }
 
+// ---------------------------------------------------------------------------------------------
+// The layer: the review page shows the CORRECTED "Message to client"; the ClickUp field is never
+// changed. Keyed on the exact text, so a later edit of the field is checked again before it shows.
+// Kill switch: SPRAKKOLL_LAYER=0 → the page shows the field exactly as written.
+
+const LAYER_TTL = 60 * 60 * 24 * 60; // 60 days
+
+function layerRedis(): Redis | null {
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) return null;
+  return new Redis({ url: process.env.UPSTASH_REDIS_REST_URL, token: process.env.UPSTASH_REDIS_REST_TOKEN });
+}
+
+const layerKey = (text: string) => `sprakkoll:msgfix:${createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
+
+export const layerOn = () => process.env.SPRAKKOLL_LAYER !== "0";
+
+/** Remember the corrected version of a message (also when nothing needed fixing). */
+export async function saveCorrectedMessage(original: string, corrected: string): Promise<void> {
+  const kv = layerRedis();
+  if (!kv || !original.trim()) return;
+  await kv.set(layerKey(original), corrected, { ex: LAYER_TTL }).catch(() => null);
+}
+
+/**
+ * The message as the client should see it. Uses the stored correction if there is one; otherwise
+ * proofreads now (and stores it). Anything going wrong or slow → the original text, unchanged.
+ * `later` lets a slow check finish in the background so the next page load has it.
+ */
+export async function correctedMessage(text: string, opts: { timeoutMs?: number; later?: (p: Promise<unknown>) => void } = {}): Promise<{ text: string; fixed: boolean; source: string }> {
+  if (!layerOn() || !text.trim()) return { text, fixed: false, source: "off" };
+  const kv = layerRedis();
+  if (kv) {
+    const hit = await kv.get<string>(layerKey(text)).catch(() => null);
+    if (typeof hit === "string") return { text: hit, fixed: hit !== text, source: "cache" };
+  }
+  const job = proofread([{ key: "message", label: "Message to client", text }]).then(async (r) => {
+    const corrected = r.fields[0]?.corrected ?? text;
+    await saveCorrectedMessage(text, corrected);
+    return corrected;
+  });
+  const timeout = new Promise<null>((res) => setTimeout(() => res(null), opts.timeoutMs ?? 8000));
+  try {
+    const corrected = await Promise.race([job, timeout]);
+    if (corrected === null) {
+      opts.later?.(job.catch(() => null));
+      return { text, fixed: false, source: "timeout" };
+    }
+    return { text: corrected, fixed: corrected !== text, source: "checked" };
+  } catch {
+    return { text, fixed: false, source: "error" };
+  }
+}
+
 /** The ClickUp comment (plain text). Only called when there is at least one fix. */
 export function commentText(r: SprakResult): string {
-  const parts: string[] = [`✍️ Språkkoll – ${r.fixCount} spelling/grammar ${r.fixCount === 1 ? "suggestion" : "suggestions"} (nothing has been changed)`];
+  const parts: string[] = [`✍️ Språkkoll – ${r.fixCount} spelling/grammar ${r.fixCount === 1 ? "fix" : "fixes"}`];
   for (const f of r.fields.filter((x) => x.fixes.length)) {
+    const auto = f.key === "message" && layerOn();
     parts.push(
       `${f.label}:\n` +
         f.fixes.map((x) => `• "${x.wrong}" → "${x.right}" (${x.why})`).join("\n") +
-        `\n\nCorrected ${f.label.toLowerCase()} (copy into the field if you agree):\n${f.corrected}`,
+        (auto
+          ? `\n\n✅ Fixed automatically: the client's review page shows this corrected message (the field itself is unchanged):\n${f.corrected}`
+          : `\n\nCorrected ${f.label.toLowerCase()} (copy into the field if you agree, nothing has been changed):\n${f.corrected}`),
     );
   }
   return parts.join("\n\n");

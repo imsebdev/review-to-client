@@ -1,4 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { waitUntil } from '@vercel/functions';
+import { correctedMessage } from '../../../lib/sprakkoll';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 30;
 
 export async function GET(request: NextRequest) {
   const CLICKUP_API_KEY = process.env.CLICKUP_API_KEY;
@@ -48,7 +53,12 @@ export async function GET(request: NextRequest) {
     };
 
     // Pull message and company name from custom fields
-    const message     = getField(['message to client', 'message to seller', 'meddelande']);
+    const messageRaw  = getField(['message to client', 'message to seller', 'meddelande']);
+    // Språkkoll layer: the client sees the corrected message; the ClickUp field is never changed.
+    const sprak = typeof messageRaw === 'string' && messageRaw.trim()
+      ? await correctedMessage(messageRaw, { later: (p) => waitUntil(p) })
+      : { text: messageRaw, fixed: false, source: 'empty' };
+    const message = sprak.text;
     const companyName = getField(['company name', 'företagsnamn', 'företag', 'client name', 'kund']);
 
     // Debug: return all field names and values to help diagnose
@@ -62,6 +72,7 @@ export async function GET(request: NextRequest) {
       taskName: task.name || '',
       message,
       companyName,
+      messageSprakkoll: { fixed: sprak.fixed, source: sprak.source },
       debug_fields: allFields,
     }, {
       headers: {
