@@ -90,7 +90,7 @@ const tick = (ms = 150) => new Promise((r) => setTimeout(r, ms));
   const comment = calls.find((c) => c.url.includes("/comment"));
   check("card comment posted with trigger + warning", !!comment && String(comment!.body.comment_text).includes("Trigger: unlabelled") && String(comment!.body.comment_text).includes("⚠️"), comment?.body);
   check("comment does not notify everyone", comment?.body.notify_all === undefined || comment?.body.notify_all === false);
-  check("Slack line posted", calls.some((c) => c.url.startsWith("https://hooks.slack.test")));
+  check("no 'Sent to seller' Slack line", !calls.some((c) => c.url.startsWith("https://hooks.slack.test") && String(c.body?.text).includes("Sent to seller")));
   check("review link field written (as before)", calls.some((c) => c.url.includes("/field/f1")));
 
   // 2) duplicate within 60 s is ignored and logged
