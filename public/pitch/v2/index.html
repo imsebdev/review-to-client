@@ -394,6 +394,7 @@
     function typeLabel(f) {
       if (f.kind === 'video') return 'Video · ' + (f.ext || '').toUpperCase();
       if (f.group === 'BANNER' && f.ext === 'zip') return 'HTML5-banner (zip)';
+      if (!f.group && f.ext === 'zip') return 'Materialpaket (zip)';
       return (f.ext || 'bild').toUpperCase();
     }
 
@@ -716,6 +717,10 @@
       const files = sorted.files;
       let html = '';
 
+      // Material packages: ready-made zips from the team ("…Material.zip"), downloaded as-is, shown first.
+      const packs = sorted.packages || [];
+      const packHtml = packs.length ? `<div class="dl-list">${packs.map(f => fileRow(f, 'Ladda ner zip')).join('')}</div>` : '';
+
       if (files.length === 1) {
         // Single file: one picture, one download button, no zip
         html = `<div class="dl-list">${fileRow(files[0])}</div>`;
@@ -736,6 +741,7 @@
         if (loose.length) html = `<div class="dl-list">${loose.map(f => fileRow(f)).join('')}</div>`;
       }
 
+      html = packHtml + (packHtml && html ? '<div style="height:14px"></div>' : '') + html;
       body.innerHTML = html;
       document.getElementById('downloadSection').hidden = !html;
     }
