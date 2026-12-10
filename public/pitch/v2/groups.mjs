@@ -78,11 +78,19 @@ export function groupWordOf(name) {
   return null;
 }
 
+/** A ready-made delivery zip: an archive with "material" in its name, e.g.
+ *  "Nybergs-SoMe+Display-Material.zip". Offered to the client as-is (own download button),
+ *  never shown in the slideshow and never put inside the zips the page builds. */
+export function isMaterialPack(name) {
+  return ARCHIVE_EXT.includes(extOf(name)) && /material/i.test(name);
+}
+
 /** Why a file is never shown or offered to the client, or null if it is. */
 export function hiddenReason(name) {
   const e = extOf(name);
   if (SHEET_EXT.includes(e)) return "sheet (order manus)";
   if (TALLY_FLYER.test(name)) return "Tally flyer (order input)";
+  if (isMaterialPack(name)) return null;
   if (ARCHIVE_EXT.includes(e) && groupWordOf(name) !== "BANNER") return "archive (zips are built on click)";
   return null;
 }
@@ -96,16 +104,19 @@ function trailingNumber(name) {
 /**
  * Sort a card's file URLs into groups.
  * @param {string[]} urls  the comma-split `preview` field from Redis
- * @returns {{ groups: {id,title,folder,files}[], files: object[], hidden: {name,url,reason}[], ungrouped: string[] }}
+ * @returns {{ groups: {id,title,folder,files}[], files: object[], packages: object[], hidden: {name,url,reason}[], ungrouped: string[] }}
  *   files: every visible file in page order, each { url, name, ext, kind, group }
+ *   packages: material zips, offered as-is, each { url, name, ext, kind: "file" }
  */
 export function sortFiles(urls) {
   const hidden = [];
   const visible = [];
+  const packages = [];
   for (const url of urls) {
     const name = fileNameFromUrl(url);
     const reason = hiddenReason(name);
     if (reason) { hidden.push({ name, url, reason }); continue; }
+    if (isMaterialPack(name)) { packages.push({ url, name, ext: extOf(name), kind: "file" }); continue; }
     visible.push({ url, name, ext: extOf(name), kind: kindOf(name), group: groupWordOf(name) });
   }
 
@@ -124,6 +135,7 @@ export function sortFiles(urls) {
   return {
     groups,
     files: groups.flatMap((g) => g.files),
+    packages: packages.sort((a, b) => a.name.localeCompare(b.name, "sv")),
     hidden,
     ungrouped: anyGrouped ? visible.filter((f) => f.group === OTHER.id).map((f) => f.name) : [],
   };
