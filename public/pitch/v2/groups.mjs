@@ -78,11 +78,11 @@ export function groupWordOf(name) {
   return null;
 }
 
-/** A ready-made delivery zip: an archive with "material" in its name, e.g.
+/** A ready-made delivery zip: an archive with "material" or "GMP" in its name, e.g.
  *  "Nybergs-SoMe+Display-Material.zip". Offered to the client as-is (own download button),
  *  never shown in the slideshow and never put inside the zips the page builds. */
 export function isMaterialPack(name) {
-  return ARCHIVE_EXT.includes(extOf(name)) && /material/i.test(name);
+  return ARCHIVE_EXT.includes(extOf(name)) && /material|(^|[^a-z])gmp([^a-z]|$)/i.test(name);
 }
 
 /** Why a file is never shown or offered to the client, or null if it is. */

@@ -16,6 +16,7 @@ const cases = {
     "Stora-Coop_V48_MVK_1080x1080_02.jpg","Stora-Coop_V48_MVK_1080x1080_01.jpg","Stora-Coop_V48_LABEL_Blomkal.png",
     "Stora-Coop_V48_POSTER_70x100.jpg","Stora-Coop_V48_POSTER_70x100_PRINT.pdf","random-extra.jpg"],
   "Banners": ["Hemmafix_BlackWeek_BANNER_980x240.zip","Hemmafix_BlackWeek_BACKUP_980x240.jpg","Hemmafix_BlackWeek_BANNER_BACKUP_300x250.jpg","old.zip"],
+  "GMP zip (Fastpartner, real card)": ["fastpartner-1200x628-objekt-1.png","Fast-partner-GMP.zip"],
   "Material zip (Nybergs, real card)": ["image (38).png","image (39).png","Nybergs-SoMe+Display-Material.zip",
     "Nybergs Bil - Volvo Selekt -   Display - SpiderAds (2026-12-04).jpg","Nybergs Bil - Volvo Selekt - SoMe - SpiderAds (2026-12-04).jpg"],
   "No group words": ["ad-1.jpg","ad-2.jpg","flyer-a4.pdf"],
