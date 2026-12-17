@@ -15,7 +15,8 @@
 //
 // What it does: reads the two fields, asks Claude for real mistakes only, and if there are any,
 // posts ONE ClickUp comment with the suggestions and the corrected text. Never changes a field,
-// never blocks sending. No mistakes → no comment (a short line in Slack only).
+// never blocks sending. No mistakes → no comment. No Slack message either, unless the comment
+// could not be posted or the check itself failed.
 // Each distinct text is checked once (Redis), so the automation firing for both fields, or
 // twice, doesn't give double comments.
 //
@@ -83,7 +84,11 @@ async function run(taskId: string, opts: { live: boolean; dry: boolean; force: b
   let slack = "skipped (dry run)";
   if (!opts.dry) {
     if (r.fixCount) comment = mayComment ? await postClickUpComment(taskId, commentText(r)) : `skipped (test mode, list ${listId} is not a test list)`;
-    slack = await postSlack(slackLine(taskId, String(task?.name || ""), r, { live: opts.live, comment })).catch((e) => `failed: ${e}`);
+    // Slack stays quiet on normal runs. It only speaks if there are fixes but the ClickUp comment
+    // could not be posted, so the suggestions aren't lost.
+    slack = r.fixCount && mayComment && comment !== "ok"
+      ? await postSlack(slackLine(taskId, String(task?.name || ""), r, { live: opts.live, comment })).catch((e) => `failed: ${e}`)
+      : "skipped (quiet)";
   } else if (r.fixCount) comment = "skipped (dry run)";
 
   console.log(`sprakkoll ${taskId}: ${r.fixCount} fixes, comment=${comment}, slack=${slack}, ${r.ms} ms`, r.usage);
