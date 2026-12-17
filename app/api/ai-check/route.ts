@@ -65,7 +65,8 @@ async function checkAndReport(taskId: string, live: boolean, movedBy?: string) {
       const issues = [...report.orderIssues, ...report.files.flatMap((f) => f.issues)];
       await setLastAiCheck(taskId, {
         status: report.status,
-        at: Date.now(),
+        // when the files were read, not when the check finished: a file added during the check counts as unchecked
+        at: Date.now() - report.ms,
         errors: issues.filter((i) => i.severity === "error").length,
         warnings: issues.filter((i) => i.severity !== "error").length,
       });

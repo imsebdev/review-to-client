@@ -8,7 +8,7 @@ import { Redis } from "@upstash/redis";
 import { fetchTask } from "../clickup-task";
 import sharp from "sharp";
 import { readAd, readCutouts, type AdReading } from "./ad";
-import { checkFile, productsFromPosterName, samePrice, similarity, type FileResult, type Issue } from "./compare";
+import { chainIssues, checkFile, fileNameIssues, norm, productsFromPosterName, samePrice, similarity, type FileResult, type Issue } from "./compare";
 import { chainFromTitle, pickFlyer, sortFiles, weekFromTitle, zipSummary, type InFile, type Sorted } from "./files";
 import { FLYER_PROMPT_VERSION, readFlyer, type FlyerProduct, type FlyerReading } from "./flyer";
 import { posterProducts, readManus, type Manus, type ManusPoster } from "./manus";
@@ -345,16 +345,18 @@ export async function runCheck(taskId: string): Promise<CheckReport> {
   }
 
   // read + compare every MVK
+  const mvkItems = new Map<number, string[]>(); // MVK number → product names read on it (for the cross-ad duplicate check)
   const mvkResults = await pool(mvks, 4, async (f) => {
     const bild = manus?.bilder.find((b) => b.index === f.mvk);
     const reading = await readAd(f.data, { poster: false, fileName: f.name });
     add(reading.usage);
+    mvkItems.set(f.mvk!, [...(mvkItems.get(f.mvk!) ?? []), ...reading.items.map((i) => i.name)]);
     adTexts.set(`MVK ${f.mvk}${f.format ? ` (${f.format})` : ""}`, textsOf(reading));
     const eff = applyFeedback(
       { expected: expectedOf((bild?.products ?? []).map((p) => p.raw)), headline: bild?.rubrik ?? null },
       feedback.changes.filter((c) => appliesTo(c, { mvk: f.mvk ?? null, poster: false })),
     );
-    return softenTouched(
+    const r = softenTouched(
       checkFile({
         file: `MVK ${f.mvk}${f.format ? ` (${f.format})` : ""}`,
         kind: "mvk",
@@ -369,7 +371,29 @@ export async function runCheck(taskId: string): Promise<CheckReport> {
       }),
       eff.touched,
     );
+    r.issues.push(...chainIssues(reading, chain), ...fileNameIssues(f.name, chain, week));
+    return r;
   });
+
+  // the same product on two different MVKs is almost always a slip — sometimes in the manus itself
+  // (X:-TRA V53: "Burrata (råkat få med den 2 gånger)", Pernilla had to point it out)
+  {
+    const byName = new Map<string, { name: string; mvks: number[] }>();
+    const uniq = (xs: string[]) => xs.filter((x, i) => xs.indexOf(x) === i);
+    for (const [n, names] of Array.from(mvkItems.entries()).sort((a, b) => a[0] - b[0]))
+      for (const name of uniq(names.map((x) => norm(x)).filter((x) => x.length > 2))) {
+        const k = name.toLowerCase();
+        const e: { name: string; mvks: number[] } = byName.get(k) ?? { name, mvks: [] };
+        if (!e.mvks.includes(n)) e.mvks.push(n);
+        byName.set(k, e);
+      }
+    for (const e of Array.from(byName.values()).filter((x) => x.mvks.length > 1))
+      orderIssues.push({
+        severity: "warning",
+        message: `Same product on ${e.mvks.map((n) => `MVK ${n}`).join(" and ")} — if the manus asks for it twice, check with Pernilla (it may be a slip in the manus)`,
+        found: e.name,
+      });
+  }
 
   // posters: read, then decide which poster spec from the manus each file is
   const posterReadings: Array<{ f: Sorted; reading: AdReading }> = await pool(posters, 2, async (f) => {
@@ -418,6 +442,7 @@ export async function runCheck(taskId: string): Promise<CheckReport> {
       eff.touched,
     );
     if (best < 0) result.issues.unshift({ severity: "warning", message: "The manus doesn't ask for a poster — checked spelling and arithmetic only" });
+    result.issues.push(...chainIssues(reading, chain), ...fileNameIssues(display, chain, week));
     return result;
   });
 

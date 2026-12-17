@@ -6,7 +6,7 @@
 
 import type { AdItem, AdReading } from "./ad";
 import type { FlyerProduct } from "./flyer";
-import { checkJfr, checkSaving, checkWeightSplash, parseOffers } from "./prices";
+import { checkJfr, checkSaving, checkUnitStyle, checkWeightSplash, parseOffers, priceUnit } from "./prices";
 
 export type Severity = "error" | "warning";
 
@@ -68,9 +68,20 @@ export function samePrice(a: string, b: string): boolean {
   return pa.every((o, i) => o.qty === pb[i].qty && o.total === pb[i].total);
 }
 
-function unitOf(s: string): string | null {
-  const m = norm(s).toLowerCase().match(/\/\s*(kg|st|liter|förp)/);
-  return m ? m[1] : null;
+/**
+ * The unit after the price must match the flyer: "/kg" vs "/st", but also a missing "/st"
+ * (X:-TRA V03 kebab "59:-" → "59:-/st") or an extra one on a multi-buy (ice cream "2 för 28:-/st" → "2 för 28:-").
+ */
+function unitIssues(adPrice: string, flyerPrice: string, product: string): Issue[] {
+  const ue = priceUnit(flyerPrice);
+  const ui = priceUnit(adPrice);
+  if (ue && ui && ue !== ui)
+    return [{ severity: "error", product, message: `Price unit differs (/${ui} on the ad, /${ue} in the flyer)`, expected: flyerPrice, found: adPrice }];
+  if (ue && !ui) return [{ severity: "error", product, message: `Price unit is missing — the flyer has "/${ue}"`, expected: flyerPrice, found: adPrice }];
+  // the flyer has no unit here: house style decides (a multi-buy never has "/st"; a single price always has a unit)
+  const style = checkUnitStyle(adPrice);
+  if (style && !style.ok) return [{ severity: "error", product, message: style.message, expected: flyerPrice, found: adPrice }];
+  return [];
 }
 
 /** Words/numbers present in one text but not the other — enough to explain an info-line difference. */
@@ -104,11 +115,76 @@ export function splitLimit(info: string, limit: string | null): { info: string; 
   return { info: cleaned, limit: lim };
 }
 
-/** dd/mm–dd/mm (any text around it) → [start, end] as comparable numbers, or null. */
-function dateRange(s: string | null): [number, number] | null {
-  const m = (s ?? "").match(/(\d{1,2})\/(\d{1,2})\D+(\d{1,2})\/(\d{1,2})/);
-  if (!m) return null;
-  return [Number(m[2]) * 100 + Number(m[1]), Number(m[4]) * 100 + Number(m[3])];
+// ---------- dates ----------
+
+type DayMonth = { d: number; m: number; text: string };
+
+/** Every day/month date in a text: "21/1", "6/12". Fractions with a unit ("1/2 kg") are not dates. */
+export function datesIn(s: string | null | undefined): DayMonth[] {
+  const out: DayMonth[] = [];
+  const re = /(?<![\d\/])(\d{1,2})\/(\d{1,2})(?![\d\/])(?!\s*(?:kg|g|l|liter|dl|cl|ml|st)\b)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(String(s ?? "")))) {
+    const d = Number(m[1]);
+    const mo = Number(m[2]);
+    if (d >= 1 && d <= 31 && mo >= 1 && mo <= 12) out.push({ d, m: mo, text: m[0] });
+  }
+  return out;
+}
+
+const dateKeys = (s: string) => datesIn(s).map((x) => `${x.d}/${x.m}`).sort().join(",");
+
+/**
+ * The flyer's validity as comparable day numbers. Handles the turn of the year (week 53/01:
+ * "28/12–3/1"): months before the start month count as next year.
+ */
+function flyerSpan(validity: string | null): { start: number; end: number; at: (x: DayMonth) => number } | null {
+  const ds = datesIn(validity);
+  if (ds.length < 2) return null;
+  const startMonth = ds[0].m;
+  const at = (x: DayMonth) => (x.m < startMonth - 6 ? x.m + 12 : x.m) * 32 + x.d;
+  return { start: at(ds[0]), end: at(ds[ds.length - 1]), at };
+}
+
+/** Texts that state when the offer is valid (an error when wrong), not an event date such as "Kanelbullens dag 4/10". */
+const VALIDITY_WORDS = /gäller|t\.?\s?o\.?\s?m|till och med|aktuella priser|erbjudande|fr\.?\s?o\.?\s?m|från och med|endast/i;
+
+/**
+ * Dates printed on the ad must lie inside the flyer's validity period, and a range must not end before it starts.
+ * Stora Coop V49 ("till och med 6/11" for 6/12) and X:-TRA V51 MVK 9/10 (wrong weekend dates) went out like this.
+ */
+function dateIssues(reading: AdReading, flyerValidity: string | null): Issue[] {
+  const issues: Issue[] = [];
+  const texts = [reading.validity ?? "", ...allTexts(reading)].filter(Boolean);
+  const seen = new Set<string>();
+  const span = flyerSpan(flyerValidity);
+  for (const t of texts) {
+    const k = key(t);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const ds = datesIn(t);
+    if (!ds.length) continue;
+    const isValidity = t === reading.validity || VALIDITY_WORDS.test(t) || ds.length >= 2;
+    if (span) {
+      const outside = ds.filter((x) => span.at(x) < span.start || span.at(x) > span.end);
+      if (outside.length)
+        issues.push({
+          severity: isValidity ? "error" : "warning",
+          message: isValidity
+            ? `Date is outside the flyer's validity period (${outside.map((x) => x.text).join(", ")})`
+            : `Date ${outside.map((x) => x.text).join(", ")} is outside the flyer's validity period — fine if it's an event date, otherwise fix it`,
+          expected: flyerValidity!,
+          found: t,
+        });
+    }
+    if (ds.length >= 2 && isValidity) {
+      const startMonth = ds[0].m;
+      const at = (x: DayMonth) => (x.m < startMonth - 6 ? x.m + 12 : x.m) * 32 + x.d;
+      if (at(ds[ds.length - 1]) < at(ds[0]))
+        issues.push({ severity: "error", message: "Date range ends before it starts", found: t });
+    }
+  }
+  return issues;
 }
 
 // ---------- matching ad items to expected products ----------
@@ -169,7 +245,9 @@ function compareProduct(m: Match): Issue[] {
   }
 
   if (!exp.found) {
-    // product not in the flyer (X:-TRA "egen vara"): only arithmetic + spelling can be checked
+    // product not in the flyer (X:-TRA "egen vara"): arithmetic, unit style + spelling can be checked
+    const style = checkUnitStyle(item.price);
+    if (style && !style.ok) issues.push({ severity: "error", product, message: style.message, found: item.price });
     issues.push(...arithmetic(item, product, { jfr: true, saving: true }));
     return issues;
   }
@@ -200,10 +278,7 @@ function compareProduct(m: Match): Issue[] {
   if (!samePrice(item.price, exp.price)) {
     issues.push({ severity: "error", product, message: "Price differs from the flyer", expected: exp.price, found: item.price });
   } else {
-    const ue = unitOf(exp.price);
-    const ui = unitOf(item.price);
-    if (ue && ui && ue !== ui)
-      issues.push({ severity: "error", product, message: "Price unit differs (/kg vs /st)", expected: exp.price, found: item.price });
+    issues.push(...unitIssues(item.price, exp.price, product));
   }
 
   if (exp.memberPrice !== item.memberPrice) {
@@ -291,6 +366,8 @@ function textMatches(t: string, want: string): boolean {
   const k = key(t);
   const w = key(want);
   if (!k || !w) return false;
+  // "Gäller endast torsdag 10/12 - söndag 13/12" is 85 % similar to "… 17/12 - söndag 20/12": dates must agree exactly
+  if ((datesIn(want).length || datesIn(t).length) && dateKeys(t) !== dateKeys(want)) return false;
   return k === w || (w.length >= 6 && (k.includes(w) || (w.includes(k) && k.length >= 6))) || similarity(t, want) >= 0.8;
 }
 
@@ -338,19 +415,23 @@ export function checkFile(opts: {
 
   for (const m of matches) issues.push(...compareProduct(m));
 
-  // validity dates
-  const fr = dateRange(opts.flyerValidity);
-  const ar = dateRange(reading.validity);
-  if (fr && ar && (ar[0] < fr[0] || ar[1] > fr[1]))
-    issues.push({ severity: "error", message: "Dates are outside the flyer's validity period", expected: opts.flyerValidity!, found: reading.validity! });
+  // validity dates: every date on the ad (not only the "Aktuella priser" line)
+  issues.push(...dateIssues(reading, opts.flyerValidity));
 
   // headline. Ads often carry several big texts (an event splash like "Kanelbullens dag 4/10!",
   // "12-PACK", "Helgerbjudande …"), so the manus headline only has to appear in one of them.
   let headline = reading.headline;
   if (opts.manusHeadline) {
     const hit = findText(reading, opts.manusHeadline);
+    // the same headline with other dates in it is a real error, not a wording difference
+    const wrongDates = hit
+      ? null
+      : allTexts(reading).find((t) => similarity(t, opts.manusHeadline!) >= 0.75 && dateKeys(t) !== dateKeys(opts.manusHeadline!));
     if (hit) headline = hit;
-    else if (!reading.headline) issues.push({ severity: "warning", message: "Headline from the manus is missing", expected: opts.manusHeadline });
+    else if (wrongDates) {
+      issues.push({ severity: "error", message: "Dates differ from the manus headline", expected: opts.manusHeadline, found: wrongDates });
+      headline = wrongDates;
+    } else if (!reading.headline) issues.push({ severity: "warning", message: "Headline from the manus is missing", expected: opts.manusHeadline });
     else
       issues.push({ severity: "warning", message: "Headline differs from the manus", expected: opts.manusHeadline, found: reading.headline });
   } else if (opts.forbidHeadline && reading.headline) {
@@ -420,4 +501,49 @@ export function productsFromPosterName(fileName: string): string[] {
     .split(/\s*&\s*|\s*,\s*|\s+och\s+/i)
     .map((s) => s.trim())
     .filter((s) => s.length > 2 && !theme.test(s));
+}
+
+// ---------- chain / brand ----------
+
+type Chain = "xtra" | "stora" | "coopplus" | "narhandel" | "coop";
+
+// in the ad's own texts and in file names ("Stora-Coop_V48…", "xtra-coop-v03…", "Coop+_V50…")
+const CHAIN_NAMES: Array<[Chain, RegExp]> = [
+  ["stora", /(?<![a-zåäö])stora[\s_-]*coop(?![a-zåäö])/i],
+  ["coopplus", /\bcoop\s*\+/i],
+  ["xtra", /(?<![a-zåäö])x\s*:\s*-?\s*tra(?![a-zåäö])|(?<![a-zåäö])x[\s_-]+tra(?![a-zåäö])|^xtra[\s_-]/i], // the X:-TRA logo / file prefix, not the "Xtra" product label
+];
+
+// Coop, Coop+ and Coop Närhandel cards share material ("Coop - Jul - V.51" is a Coop+ job); Stora Coop and X:-TRA don't
+const family = (c: Chain) => (c === "stora" || c === "xtra" ? c : "coop");
+
+function otherChain(text: string, own: Chain): Chain | null {
+  for (const [c, re] of CHAIN_NAMES) if (family(c) !== family(own) && re.test(text)) return c;
+  return null;
+}
+
+export function chainLabel(chain: string | null): string {
+  return chain === "stora" ? "Stora Coop" : chain === "coopplus" ? "Coop+" : chain === "xtra" ? "X:-TRA" : chain === "narhandel" ? "Coop Närhandel" : "Coop";
+}
+
+/**
+ * Another chain's name in the ad's own texts (logo line, slogan, headline) — the Coop+ V49 poster said "Stora Coop".
+ * Product names and info lines are not scanned: "Xtra. Fryst." is a product brand that every chain sells.
+ */
+export function chainIssues(reading: AdReading, chain: Chain | null): Issue[] {
+  if (!chain) return [];
+  const hit = [reading.headline ?? "", ...reading.otherText].filter(Boolean).find((t) => otherChain(t, chain));
+  return hit ? [{ severity: "error", message: `Another chain's name is on the ad — this card is ${chainLabel(chain)}`, found: hit }] : [];
+}
+
+/** A file named for another chain or week is usually a copy of an old job ("X-TRA - Veckoboost 50 …" on the V51 card). */
+export function fileNameIssues(fileName: string, chain: Chain | null, week: number | null): Issue[] {
+  const base = (fileName.split("/").pop() || fileName).replace(/\.[a-z0-9]+$/i, "");
+  const issues: Issue[] = [];
+  if (chain && otherChain(base, chain))
+    issues.push({ severity: "warning", message: `File name is for another chain — this card is ${chainLabel(chain)}. Is it an old file?`, found: base });
+  const wk = base.match(/(?:veckoboost|vecka|\bv)[\s._-]*0?(\d{1,2})(?!\d)/i);
+  if (week && wk && Number(wk[1]) !== week)
+    issues.push({ severity: "warning", message: `File name says week ${Number(wk[1])}, the card is week ${week} — is it an old file?`, found: base });
+  return issues;
 }
