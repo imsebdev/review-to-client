@@ -9,6 +9,7 @@ process.env.CLICKUP_API_KEY = "pk_fake";
 process.env.STEALTH_SECRET = "s3cret";
 process.env.SEND_TO_SELLER_LIVE = "1";
 process.env.SLACK_WEBHOOK_ORDERS = "https://hooks.slack.test/orders";
+process.env.SLACK_WEBHOOK_COOP_QA = "https://hooks.slack.test/qa";
 process.env.PUBLIC_BASE_URL = "https://example.test";
 
 // ---------- fakes ----------
@@ -16,6 +17,7 @@ const store = new Map<string, any>();
 const lists = new Map<string, string[]>();
 const calls: Array<{ url: string; body?: any }> = [];
 let taskStatus = "send to seller";
+let attachments: any[] = [];
 
 function redisCmd(cmd: any[]): any {
   const [op, key, ...a] = cmd.map((c: any) => (typeof c === "string" ? c : c));
@@ -47,7 +49,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
   if (url.includes("api.clickup.com/api/v2/task/") && url.includes("/field/")) return json({});
   if (url.includes("api.clickup.com/api/v2/task/"))
     return json({
-      id: "TASK1", name: "Stora Coop - V.50", date_created: "1795793106636", status: { status: taskStatus }, attachments: [],
+      id: "TASK1", name: "Stora Coop - V.50", date_created: "1795793106636", status: { status: taskStatus }, attachments,
       custom_fields: [
         { id: "f1", name: "Client Review Link", value: "" },
         { id: "f2", name: "Requester Email:", value: "client@example.test" },
@@ -55,6 +57,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
       ],
     });
   if (url.startsWith("https://hooks.slack.test")) return new Response("ok");
+  if (url.startsWith("https://example.test/api/ai-check")) return json({ ok: true, accepted: true }, 202);
   throw new Error("unexpected fetch " + url);
 }) as any;
 
@@ -111,6 +114,40 @@ const tick = (ms = 150) => new Promise((r) => setTimeout(r, ms));
   check("still sends with open errors (warn only)", out.ok === true && out.live === true && out.email !== undefined, out);
   check("both warnings present", out.warnings.length === 2 && out.warnings.some((w: string) => w.includes("in progress")) && out.warnings.some((w: string) => w.includes("4 error")), out.warnings);
   check("labelled source shows as 'button'", String(calls.find((c) => c.url.includes("/comment"))?.body.comment_text).includes("Trigger: button"));
+
+  // 3b) a file added after the last check (X:-TRA V03: MVK 3 uploaded after the check said "missing")
+  //     -> warning, a fresh AI check is requested, and the warnings go to #content-checker
+  store.delete("sts:sent:TASK4");
+  taskStatus = "send to seller";
+  const checkedAt = Date.now() - 4 * 3600_000;
+  await setLastAiCheck("TASK4", { status: "failed", at: checkedAt, errors: 1, warnings: 1 });
+  attachments = [{ id: "a1", title: "xtra-coop-v03-mvk3.jpg", date: String(checkedAt + 3600_000), url: "https://x.test/a1" }];
+  calls.length = 0;
+  res = await sts.POST(mk("taskId=TASK4&secret=s3cret&src=button"));
+  out = await res.json();
+  await tick();
+  check("stale check is a warning", out.warnings.some((w: string) => w.includes("files changed after the last AI check") && w.includes("xtra-coop-v03-mvk3.jpg")), out.warnings);
+  check("a fresh AI check is requested", calls.some((c) => c.url.startsWith("https://example.test/api/ai-check?taskId=TASK4")));
+  check("warnings posted to #content-checker", calls.some((c) => c.url === "https://hooks.slack.test/qa" && String(c.body?.text).includes("open issues")));
+  check("still sends (warn only)", out.ok === true && out.live === true, out);
+
+  // 3c) checked after the newest file, no errors -> no warning, no new check, no Slack
+  store.delete("sts:sent:TASK5");
+  await setLastAiCheck("TASK5", { status: "passed", at: Date.now(), errors: 0, warnings: 0 });
+  calls.length = 0;
+  res = await sts.POST(mk("taskId=TASK5&secret=s3cret&src=button"));
+  out = await res.json();
+  await tick();
+  check("up-to-date passed check: no warnings, no recheck, no Slack", out.warnings.length === 0 && !calls.some((c) => c.url.includes("/api/ai-check")) && !calls.some((c) => c.url === "https://hooks.slack.test/qa"), out.warnings);
+
+  // 3d) no check recorded at all -> one is started
+  store.delete("sts:sent:TASK6");
+  attachments = [];
+  calls.length = 0;
+  res = await sts.POST(mk("taskId=TASK6&secret=s3cret&src=button"));
+  out = await res.json();
+  await tick();
+  check("no check recorded: check requested", calls.some((c) => c.url.startsWith("https://example.test/api/ai-check?taskId=TASK6")), out.warnings);
 
   // 4) wrong secret still rejected
   res = await sts.POST(mk("taskId=TASK1&secret=nope"));

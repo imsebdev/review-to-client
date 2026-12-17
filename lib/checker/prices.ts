@@ -199,7 +199,9 @@ export function checkJfr(priceText: string, info: string): Finding[] {
  */
 export function checkSaving(priceText: string, info: string, savingText: string): Finding | null {
   const offers = parseOffers(priceText);
-  const ord = info.match(/(?:ord\.?\s*pris|tidigare lägsta pris)\s*(?:från\s*)?([\d:,.\-]+?)\/st/i);
+  // per piece ("Ord. pris 39:90/st") and per kilo/litre ("Ord. pris 109:-/kg", X:-TRA V03 cheese: "Du sparar 25:60/kg"
+  // was printed where 109:- − 84:90 = 24:10 — it used to be skipped because only /st was read)
+  const ord = info.match(/(?:ord\.?\s*pris|tidigare lägsta pris)\s*(?:från\s*)?([\d:,.\-]+?)\/\s*(st|kg|liter|förp)/i);
   // "5:60", "5,60", "11:-" — or superscript öre read as "5 60"
   const saving = savingText.match(/(\d{1,5}\s+\d{2}\b|\d{1,5}(?:[:.,]\d{2}|:-)?)/);
   if (!offers.length || !ord || !saving) return null;
@@ -207,6 +209,11 @@ export function checkSaving(priceText: string, info: string, savingText: string)
   const savOre = parseMoney(saving[1].replace(/\s+/, ":"));
   if (ordOre == null || savOre == null) return null;
   const o = offers[0];
+  // only compare like with like: a /kg offer against a /kg ordinary price, a piece price against /st or /förp
+  const ordUnit = ord[2].toLowerCase();
+  const offerUnit = o.per ?? "st";
+  const pieceLike = (u: string) => u === "st" || u === "förp";
+  if (offerUnit !== ordUnit && !(pieceLike(offerUnit) && pieceLike(ordUnit))) return null;
   const expected = ordOre * o.qty - o.total;
   const ok = Math.abs(expected - savOre) <= 1;
   return {
@@ -215,6 +222,31 @@ export function checkSaving(priceText: string, info: string, savingText: string)
     expected: formatMoney(expected),
     found: formatMoney(savOre),
   };
+}
+
+/** The unit printed after a price: "59:-/st" → "st", "12:90/ask" → "ask", "2 för 28:-" → null. */
+export function priceUnit(priceText: string): string | null {
+  const m = priceText.toLowerCase().match(/\/\s*([a-zåäö]+)/);
+  return m ? m[1] : null;
+}
+
+export const isMultiBuy = (priceText: string) => /\d+\s*(?:st\s*)?-?\s*för\b/i.test(priceText);
+
+/**
+ * Coop's house style for price units, used when there is no flyer line to compare with
+ * (X:-TRA own products, cards without a flyer). From Pernilla's corrections, X:-TRA V03:
+ * a single price carries its unit ("59:-/st", "84:90/kg"); a multi-buy ("2 för 28:-") has none.
+ */
+export function checkUnitStyle(priceText: string): Finding | null {
+  if (!parseOffers(priceText).length) return null;
+  const unit = priceUnit(priceText);
+  if (isMultiBuy(priceText)) {
+    if (unit === "st")
+      return { ok: false, message: `Multi-buy price shouldn't end in "/st" — write "${priceText.replace(/\s*\/\s*st\b\.?/i, "").trim()}"`, found: priceText };
+    return null;
+  }
+  if (!unit) return { ok: false, message: 'Price has no unit — a single price needs "/st", "/kg" or similar', found: priceText };
+  return null;
 }
 
 /** A weight splash ("1 KG", "500 G") must agree with the pack size in the info line. */
