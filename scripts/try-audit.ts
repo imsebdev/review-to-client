@@ -116,7 +116,7 @@ const tick = (ms = 150) => new Promise((r) => setTimeout(r, ms));
   check("labelled source shows as 'button'", String(calls.find((c) => c.url.includes("/comment"))?.body.comment_text).includes("Trigger: button"));
 
   // 3b) a file added after the last check (X:-TRA V03: MVK 3 uploaded after the check said "missing")
-  //     -> warning, a fresh AI check is requested, and the warnings go to #content-checker
+  //     -> warning naming the unchecked file, warnings go to #content-checker, no new check from the send
   store.delete("sts:sent:TASK4");
   taskStatus = "send to seller";
   const checkedAt = Date.now() - 4 * 3600_000;
@@ -127,7 +127,7 @@ const tick = (ms = 150) => new Promise((r) => setTimeout(r, ms));
   out = await res.json();
   await tick();
   check("stale check is a warning", out.warnings.some((w: string) => w.includes("files changed after the last AI check") && w.includes("xtra-coop-v03-mvk3.jpg")), out.warnings);
-  check("a fresh AI check is requested", calls.some((c) => c.url.startsWith("https://example.test/api/ai-check?taskId=TASK4")));
+  check("no AI check is started by the send", !calls.some((c) => c.url.includes("/api/ai-check")));
   check("warnings posted to #content-checker", calls.some((c) => c.url === "https://hooks.slack.test/qa" && String(c.body?.text).includes("open issues")));
   check("still sends (warn only)", out.ok === true && out.live === true, out);
 
@@ -138,16 +138,16 @@ const tick = (ms = 150) => new Promise((r) => setTimeout(r, ms));
   res = await sts.POST(mk("taskId=TASK5&secret=s3cret&src=button"));
   out = await res.json();
   await tick();
-  check("up-to-date passed check: no warnings, no recheck, no Slack", out.warnings.length === 0 && !calls.some((c) => c.url.includes("/api/ai-check")) && !calls.some((c) => c.url === "https://hooks.slack.test/qa"), out.warnings);
+  check("up-to-date passed check: no warnings, no Slack", out.warnings.length === 0 && !calls.some((c) => c.url === "https://hooks.slack.test/qa"), out.warnings);
 
-  // 3d) no check recorded at all -> one is started
+  // 3d) no check recorded at all -> warning only, nothing started
   store.delete("sts:sent:TASK6");
   attachments = [];
   calls.length = 0;
   res = await sts.POST(mk("taskId=TASK6&secret=s3cret&src=button"));
   out = await res.json();
   await tick();
-  check("no check recorded: check requested", calls.some((c) => c.url.startsWith("https://example.test/api/ai-check?taskId=TASK6")), out.warnings);
+  check("no check recorded: warned, no check started", out.warnings.some((w: string) => w.includes("no AI check")) && !calls.some((c) => c.url.includes("/api/ai-check")), out.warnings);
 
   // 4) wrong secret still rejected
   res = await sts.POST(mk("taskId=TASK1&secret=nope"));

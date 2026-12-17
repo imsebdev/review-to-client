@@ -23,7 +23,7 @@ import { emailConfigured, escapeHtml, sendMail } from "../../../lib/email";
 import { waitUntil } from "@vercel/functions";
 import { audit, getLastAiCheck, stockholm } from "../../../lib/audit";
 import { postClickUpComment, postSlack } from "../../../lib/checker/report";
-import { newestAttachment, requestAiCheck } from "../../../lib/checker/trigger";
+import { newestAttachment } from "../../../lib/checker/trigger";
 
 const kv = new Redis({
   url: process.env.UPSTASH_REDIS_REST_URL!,
@@ -68,30 +68,25 @@ function callerInfo(req: NextRequest, body: any, q: URLSearchParams) {
 }
 
 /**
- * Reasons to double-check a card that is being sent. Warnings only: they never stop the send.
- * recheck = no check has seen the files that are on the card now, so a fresh one is started right after the send
- * (X:-TRA V03 and Stora Coop V51 went out with an MVK added after the last check, which had only said "missing").
+ * Reasons to double-check a card that is being sent. Warnings only: they never stop the send, and no new
+ * check is started here (stealth updates start one). "Files changed after the last check" names what wasn't read:
+ * X:-TRA V03 and Stora Coop V51 went out with an MVK added after the last check, which had only said "missing".
  */
-async function readinessWarnings(taskId: string, task: any): Promise<{ warnings: string[]; recheck: boolean }> {
+async function readinessWarnings(taskId: string, task: any): Promise<string[]> {
   const out: string[] = [];
-  let recheck = false;
   const expected = (process.env.SEND_TO_SELLER_EXPECT_STATUS || "send to seller").toLowerCase();
   const status = String(task?.status?.status || "").toLowerCase();
   if (status && status !== expected) out.push(`card status is "${status}", not "${expected}"`);
   const last = await getLastAiCheck(taskId);
   const newest = newestAttachment(task);
-  if (!last) {
-    out.push("no AI check result is recorded for this card — a check is running now");
-    recheck = true;
-  } else {
-    if (newest && newest.at > last.at) {
-      out.push(`files changed after the last AI check (newest: "${newest.title}", ${stockholm(newest.at)}; check: ${stockholm(last.at)}) — a new check is running now`);
-      recheck = true;
-    }
+  if (!last) out.push("no AI check result is recorded for this card");
+  else {
+    if (newest && newest.at > last.at)
+      out.push(`files changed after the last AI check (newest: "${newest.title}", ${stockholm(newest.at)}; check: ${stockholm(last.at)}) — they haven't been checked`);
     if (last.status === "failed") out.push(`last AI check found ${last.errors} error(s) that may still be open`);
     else if (last.status === "incomplete") out.push("last AI check was incomplete (manus or flyer missing)");
   }
-  return { warnings: out, recheck };
+  return out;
 }
 
 export async function POST(req: NextRequest) {
@@ -238,7 +233,7 @@ export async function POST(req: NextRequest) {
 
   // Audit trail + visible notice (live sends get the card comment; tests only the audit line).
   // No Slack post for normal sends: it was noise in #spiderads-orders. The audit log is the record.
-  const { warnings, recheck } = await readinessWarnings(taskId, task).catch(() => ({ warnings: [] as string[], recheck: false }));
+  const warnings = await readinessWarnings(taskId, task).catch(() => [] as string[]);
   result.warnings = warnings;
   const at = Date.now();
   waitUntil(
@@ -270,8 +265,6 @@ export async function POST(req: NextRequest) {
         ...(warnings.length ? ["", "⚠️ Check this card:", ...warnings.map((w) => `• ${w}`)] : []),
       ];
       const comment = await postClickUpComment(taskId, lines.join("\n")).catch((e) => `failed ${String(e).slice(0, 80)}`);
-      // the files the client now sees haven't all been checked: check them again straight away
-      const check = recheck ? await requestAiCheck(taskId, "send to seller").catch(() => "failed") : "not needed";
       // a card that goes out with open issues is posted to #content-checker, where the AI check results land —
       // a comment on the card alone was missed (X:-TRA V03, Stora Coop V51)
       let slack = "none";
@@ -281,11 +274,11 @@ export async function POST(req: NextRequest) {
           [
             `⚠️ *Sent to the client with open issues* — <https://app.clickup.com/t/${taskId}|${name}>`,
             ...warnings.map((w) => `• ${w}`),
-            "Check the card before the client does; fix with a stealth update.",
+            "Fine to ignore if the change was agreed outside ClickUp; otherwise fix with a stealth update.",
           ].join("\n"),
         ).catch(() => "failed");
       }
-      console.log(`send-to-seller notice: task ${taskId} comment=${comment} warnings=${warnings.length} recheck=${check} slack=${slack}`);
+      console.log(`send-to-seller notice: task ${taskId} comment=${comment} warnings=${warnings.length} slack=${slack}`);
     })().catch((e) => console.error("send-to-seller: notice failed", e)),
   );
 
