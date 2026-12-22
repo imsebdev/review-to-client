@@ -13,8 +13,6 @@
 //
 import { NextRequest, NextResponse } from "next/server";
 import { Redis } from "@upstash/redis";
-import { waitUntil } from "@vercel/functions";
-import { requestAiCheck } from "../../../lib/checker/trigger";
 
 const kv = new Redis({
   url: process.env.UPSTASH_REDIS_REST_URL!,
@@ -124,9 +122,8 @@ export async function POST(req: NextRequest) {
     await postClickUpComment(taskId, `🕵️ Stealth update: ${comment || "Files updated silently."}`);
   }
 
-  // The client sees new files: check them, so a fix that brings a new mistake is caught before she looks.
-  // In the background; the stealth update itself is done and answered as before.
-  waitUntil(requestAiCheck(taskId, "stealth update"));
+  // No AI check here: the card is already with the client, so it is too late to help and only costs tokens.
+  // The check runs when a card enters "internal review".
 
   return NextResponse.json({ ok: true, message: "Files updated silently." });
 }
