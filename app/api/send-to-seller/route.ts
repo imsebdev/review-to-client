@@ -69,7 +69,7 @@ function callerInfo(req: NextRequest, body: any, q: URLSearchParams) {
 
 /**
  * Reasons to double-check a card that is being sent. Warnings only: they never stop the send, and no new
- * check is started here (stealth updates start one). "Files changed after the last check" names what wasn't read:
+ * check is started here or by a stealth update. "Files changed after the last check" names what wasn't read:
  * X:-TRA V03 and Stora Coop V51 went out with an MVK added after the last check, which had only said "missing".
  */
 async function readinessWarnings(taskId: string, task: any): Promise<string[]> {
